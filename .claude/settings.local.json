@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(npm install *)",
+      "Bash(docker compose *)",
+      "Bash(docker info *)",
+      "Bash(Start-Process \"C:\\\\Program Files\\\\Docker\\\\Docker\\\\Docker Desktop.exe\")",
+      "PowerShell(Start-Process \"C:\\\\Program Files\\\\Docker\\\\Docker\\\\Docker Desktop.exe\")",
+      "PowerShell($timeout = 90; $elapsed = 0; do { Start-Sleep -Seconds 5; $elapsed += 5; $result = docker info 2>&1 | Select-String \"Server Version\"; if \\($result\\) { Write-Output \"Docker ready after ${elapsed}s\"; break } else { Write-Output \"Waiting... ${elapsed}s\" } } while \\($elapsed -lt $timeout\\); if \\($elapsed -ge $timeout\\) { Write-Output \"Timed out waiting for Docker\" })",
+      "Bash(npm run *)",
+      "Bash(npx prisma *)",
+      "Bash(docker exec *)"
+    ]
+  }
+}

@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PM SaaS — Flowcharts</title>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 40px 24px;
+    }
+    h1 {
+      font-size: 1.8rem;
+      font-weight: 700;
+      margin-bottom: 8px;
+      color: #f8fafc;
+    }
+    .subtitle {
+      color: #94a3b8;
+      margin-bottom: 48px;
+      font-size: 0.95rem;
+    }
+    .card {
+      background: #1e293b;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: 32px;
+      margin-bottom: 40px;
+      max-width: 1100px;
+      margin-left: auto;
+      margin-right: auto;
+    }
+    .card h2 {
+      font-size: 1.2rem;
+      font-weight: 600;
+      color: #7dd3fc;
+      margin-bottom: 24px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid #334155;
+    }
+    .mermaid {
+      display: flex;
+      justify-content: center;
+      overflow-x: auto;
+    }
+    .mermaid svg {
+      max-width: 100%;
+    }
+  </style>
+</head>
+<body>
+
+<h1>PM SaaS — Flowcharts</h1>
+<p class="subtitle">Architecture and flow diagrams for the project management application.</p>
+
+<div class="card">
+  <h2>1. Overall Architecture</h2>
+  <div class="mermaid">
+flowchart TD
+    Browser["Browser\n(React / Next.js)"]
+
+    subgraph NextJS["Next.js Server"]
+        MW["middleware.ts\n(JWT fast-verify, redirect)"]
+        Pages["App Pages\n/dashboard  /projects  /members"]
+        API["API Route Handlers\n/api/**"]
+        WA["withAuth() wrapper\n(session + RBAC)"]
+    end
+
+    subgraph Lib["Core Libraries"]
+        AUTH["auth.ts\nJWT + Session"]
+        RBAC["rbac.ts\nPermission matrix"]
+        PRISMA["prisma.ts\nORM client"]
+        RT["realtime.ts\nEventEmitter pub/sub"]
+        NOTIF["notifications.ts\nCreate + push"]
+        STORAGE["storage.ts\nLocal / S3 driver"]
+        ACTIVITY["activity.ts\nAudit log writer"]
+    end
+
+    DB[("PostgreSQL\n(Docker container)")]
+
+    Browser -- "HTTP request" --> MW
+    MW -- "valid JWT → allow" --> Pages
+    MW -- "invalid JWT → redirect /login" --> Browser
+    Pages -- "fetch()" --> API
+    API --> WA
+    WA --> AUTH
+    WA --> RBAC
+    WA --> PRISMA
+    PRISMA --> DB
+    API --> NOTIF
+    NOTIF --> RT
+    RT -- "SSE stream\n/api/realtime/[channel]" --> Browser
+    API --> STORAGE
+    API --> ACTIVITY
+    ACTIVITY --> PRISMA
+  </div>
+</div>
+
+<div class="card">
+  <h2>2. Authentication Flow</h2>
+  <div class="mermaid">
+flowchart TD
+    A([User submits login form]) --> B[POST /api/auth/login]
+    B --> C{Email exists?}
+    C -- No --> D[Return 401]
+    C -- Yes --> E{bcrypt.compare\npassword + hash}
+    E -- Mismatch --> D
+    E -- Match --> F[Create Session row in DB\nstore sha256 of random token]
+    F --> G[Sign JWT\npayload: uid + sid]
+    G --> H[Set httpOnly cookie\npm_session = JWT]
+    H --> I([Redirect to /dashboard])
+
+    subgraph "Every subsequent request"
+        J([Browser sends cookie]) --> K[middleware.ts\njwt.verify — no DB call]
+        K -- Invalid / expired --> L[Redirect to /login]
+        K -- Valid --> M[Allow to page / API]
+        M --> N[API: getCurrentUser\nlook up Session row in DB]
+        N -- revokedAt set --> O[Return 401]
+        N -- expired --> O
+        N -- OK --> P[Inject user into handler]
+    end
+
+    subgraph "Logout"
+        Q([User clicks logout]) --> R[POST /api/auth/logout]
+        R --> S[Set Session.revokedAt = now]
+        S --> T[Clear cookie maxAge=0]
+        T --> U([Redirect to /login])
+    end
+
+    subgraph "Forgot password"
+        V([User submits email]) --> W[POST /api/auth/forgot-password]
+        W --> X[Always return 200\nno user enumeration]
+        W --> Y[If user exists:\ncreate PasswordResetToken\nlog link to console in dev]
+        Y --> Z[PATCH /api/auth/forgot-password\nwith token + new password]
+        Z --> AA[Validate token, not expired, not used]
+        AA --> AB[bcrypt new password]
+        AB --> AC[Revoke ALL sessions]
+        AC --> AD([User must log in again])
+    end
+  </div>
+</div>
+
+<div class="card">
+  <h2>3. API Request &amp; RBAC Flow</h2>
+  <div class="mermaid">
+flowchart TD
+    A([Incoming API request]) --> B[withAuth wrapper\nsrc/lib/api-handler.ts]
+    B --> C[getCurrentUser\nverify JWT + DB session lookup]
+    C -- null --> D[401 Unauthorized]
+    C -- User --> E[Inject user into ctx]
+    E --> F{Handler calls\nrequireMembership?}
+    F -- Yes --> G[SELECT from Membership\nwhere userId + organizationId]
+    G -- Not found --> H[403 Forbidden]
+    G -- Found --> I[Return membership with role]
+    F -- No --> J[Proceed to handler logic]
+    I --> K{Handler calls\nassertPermission?}
+    K -- Yes --> L{roleHas\nrole, permission}
+    L -- false --> M[403 PermissionError]
+    L -- true --> N[Permission granted]
+    K -- No --> N
+    N --> O{Is user a GUEST?}
+    O -- Yes --> P{Is user the assignee\nof this task?}
+    P -- No --> Q[403 Forbidden\nGuests only see assigned tasks]
+    P -- Yes --> R[Allow scoped action]
+    O -- No --> R
+    R --> S[Execute handler\nDB query via Prisma]
+    S --> T[Return JSON response]
+  </div>
+</div>
+
+<div class="card">
+  <h2>4. Task Lifecycle — Create / Update → Audit → Notify → Realtime</h2>
+  <div class="mermaid">
+flowchart TD
+    A([Client: POST /api/tasks\nor PATCH /api/tasks/:id]) --> B[withAuth\nverify session]
+    B --> C[requireMembership\ncheck org access]
+    C --> D[Zod schema validation\nsrc/lib/validation.ts]
+    D -- Invalid --> E[400 Bad Request]
+    D -- Valid --> F{Create or Update?}
+
+    subgraph Create
+        F -- Create --> G[prisma.task.create]
+        G --> H[logActivity TASK_CREATED]
+        G --> I{assigneeId set?}
+        I -- Yes --> J[notify assignee\nTASK_ASSIGNED]
+    end
+
+    subgraph Update
+        F -- Update --> K[Fetch existing task]
+        K --> L[prisma.task.update]
+        L --> M[logActivity TASK_UPDATED]
+        L --> N{Status changed?}
+        N -- Yes --> O[notify watchers\nTASK_STATUS_CHANGED]
+        L --> P{Assignee changed?}
+        P -- Yes --> Q[notify new assignee\nTASK_ASSIGNED]
+    end
+
+    subgraph "Comment on task"
+        R([POST /api/tasks/:id/comments]) --> S[Save Comment row]
+        S --> T[extractMentionIds\nparse @userId in body]
+        T --> U[notify mentioned users\nTASK_MENTIONED]
+        S --> V[notify watchers\nTASK_COMMENTED]
+    end
+
+    J --> W[notify\nsrc/lib/notifications.ts]
+    O --> W
+    Q --> W
+    U --> W
+    V --> W
+
+    W --> X[prisma.notification.create]
+    X --> Y["publish to user:{recipientId}"]
+    H --> Z["publish to project:{projectId}"]
+    M --> Z
+    Y -- SSE --> AA([Browser: notification bell updates])
+    Z -- SSE --> AB([Browser: kanban board updates])
+  </div>
+</div>
+
+<div class="card">
+  <h2>5. Realtime (SSE) Flow</h2>
+  <div class="mermaid">
+flowchart LR
+    subgraph Client
+        A["useRealtime hook\nsrc/hooks/use-realtime.ts"]
+        B["EventSource\nGET /api/realtime/channel"]
+    end
+
+    subgraph Server
+        C["GET /api/realtime/[channel]"]
+        D["Auth check\nproject:{id} → must be member\nuser:{id} → must be that user"]
+        E["sseStreamFor(channel)\nReadableStream"]
+        F["subscribe(channel)\nEventEmitter.on"]
+        G["Heartbeat :ping every 25s"]
+    end
+
+    subgraph Publishers
+        H["Task API\npublish('project:id', event)"]
+        I["Notification service\npublish('user:id', notif)"]
+        J["Comment API\npublish('task:id', event)"]
+    end
+
+    subgraph Bus["In-process bus (swap → Redis for multi-node)"]
+        K["EventEmitter\nglobalThis.__pmBus"]
+    end
+
+    A --> B
+    B -- "GET with cookie" --> C
+    C --> D
+    D -- "403" --> B
+    D -- "OK" --> E
+    E --> F
+    F --> K
+    G --> E
+    H --> K
+    I --> K
+    J --> K
+    K -- "emit event" --> F
+    F -- "SSE data" --> B
+    B -- "onmessage" --> A
+    A -- "setState" --> L([React re-renders])
+  </div>
+</div>
+
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: "dark",
+    themeVariables: {
+      primaryColor: "#1e40af",
+      primaryTextColor: "#e2e8f0",
+      primaryBorderColor: "#3b82f6",
+      lineColor: "#64748b",
+      secondaryColor: "#0f172a",
+      tertiaryColor: "#1e293b",
+    },
+  });
+</script>
+</body>
+</html>

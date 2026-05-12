@@ -1,0 +1,418 @@
+// =====================================================================
+// PM-SaaS — Prisma schema
+// ---------------------------------------------------------------------
+// Multi-tenant project management application.
+// All tenant-scoped tables include `organizationId` for isolation and
+// indexed access. Foreign keys cascade on parent delete where it makes
+// sense; soft-deletes are tracked via `deletedAt` on top-level entities.
+// =====================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------
+
+enum MembershipRole {
+  OWNER
+  ADMIN
+  MEMBER
+  GUEST
+}
+
+enum ProjectStatus {
+  PLANNING
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+  ARCHIVED
+}
+
+enum TaskStatus {
+  BACKLOG
+  TODO
+  IN_PROGRESS
+  IN_REVIEW
+  DONE
+  CANCELLED
+}
+
+enum TaskPriority {
+  NONE
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+enum InvitationStatus {
+  PENDING
+  ACCEPTED
+  REVOKED
+  EXPIRED
+}
+
+enum NotificationType {
+  TASK_ASSIGNED
+  TASK_UPDATED
+  TASK_COMMENTED
+  TASK_MENTIONED
+  TASK_DUE_SOON
+  TASK_STATUS_CHANGED
+  ORG_INVITED
+}
+
+enum ActivityAction {
+  TASK_CREATED
+  TASK_UPDATED
+  TASK_DELETED
+  TASK_STATUS_CHANGED
+  TASK_ASSIGNED
+  TASK_COMMENTED
+  TASK_ATTACHMENT_ADDED
+  TASK_ATTACHMENT_REMOVED
+  PROJECT_CREATED
+  PROJECT_UPDATED
+  PROJECT_DELETED
+  MEMBER_INVITED
+  MEMBER_JOINED
+  MEMBER_REMOVED
+  MEMBER_ROLE_CHANGED
+}
+
+// ---------------------------------------------------------------------
+// Users & auth
+// ---------------------------------------------------------------------
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  avatarUrl    String?
+  emailVerifiedAt DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  deletedAt    DateTime?
+
+  // Relations
+  memberships       Membership[]
+  createdOrgs       Organization[]   @relation("OrgCreatedBy")
+  createdProjects   Project[]        @relation("ProjectCreatedBy")
+  createdTasks      Task[]           @relation("TaskCreatedBy")
+  assignedTasks     Task[]           @relation("TaskAssignee")
+  comments          Comment[]
+  uploadedFiles     Attachment[]     @relation("AttachmentUploader")
+  notifications     Notification[]   @relation("NotificationRecipient")
+  activityEvents    ActivityEvent[]  @relation("ActivityActor")
+  watching          TaskWatcher[]
+  sessions          Session[]
+  passwordResets    PasswordResetToken[]
+  sentInvitations   Invitation[]     @relation("InvitationSender")
+
+  @@index([email])
+  @@index([deletedAt])
+}
+
+// Persisted server-side sessions (works alongside the signed JWT cookie).
+// Used to support hard logout / revocation.
+model Session {
+  id           String   @id @default(cuid())
+  userId       String
+  tokenHash    String   @unique  // sha256 of the session token sent to client
+  userAgent    String?
+  ip           String?
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  createdAt    DateTime @default(now())
+  lastUsedAt   DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  userId    String
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ---------------------------------------------------------------------
+// Organizations / Workspaces — the tenant boundary
+// ---------------------------------------------------------------------
+
+model Organization {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  createdById String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  deletedAt   DateTime?
+
+  createdBy   User           @relation("OrgCreatedBy", fields: [createdById], references: [id])
+  memberships Membership[]
+  projects    Project[]
+  tasks       Task[]
+  invitations Invitation[]
+  labels      Label[]
+  activity    ActivityEvent[]
+
+  @@index([slug])
+  @@index([deletedAt])
+}
+
+// Join table: user <-> organization, with role.
+// This is the authoritative source of tenant access.
+model Membership {
+  id             String         @id @default(cuid())
+  userId         String
+  organizationId String
+  role           MembershipRole @default(MEMBER)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, organizationId])
+  @@index([organizationId])
+  @@index([userId])
+}
+
+model Invitation {
+  id             String           @id @default(cuid())
+  organizationId String
+  email          String
+  role           MembershipRole   @default(MEMBER)
+  tokenHash      String           @unique
+  status         InvitationStatus @default(PENDING)
+  invitedById    String
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  createdAt      DateTime         @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy    User         @relation("InvitationSender", fields: [invitedById], references: [id])
+
+  @@unique([organizationId, email])
+  @@index([organizationId])
+  @@index([status])
+}
+
+// ---------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------
+
+model Project {
+  id             String         @id @default(cuid())
+  organizationId String
+  name           String
+  description    String?
+  status         ProjectStatus  @default(ACTIVE)
+  color          String?        // hex e.g. "#6366F1"
+  createdById    String
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  deletedAt      DateTime?
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy    User         @relation("ProjectCreatedBy", fields: [createdById], references: [id])
+  tasks        Task[]
+
+  @@index([organizationId])
+  @@index([organizationId, status])
+  @@index([deletedAt])
+}
+
+// ---------------------------------------------------------------------
+// Tasks
+// ---------------------------------------------------------------------
+
+model Task {
+  id             String       @id @default(cuid())
+  organizationId String       // denormalised for fast tenant filtering / RBAC checks
+  projectId      String
+  parentTaskId   String?      // subtask parent (self-reference)
+
+  title       String
+  description String?       @db.Text
+  status      TaskStatus    @default(TODO)
+  priority    TaskPriority  @default(NONE)
+  dueDate     DateTime?
+  position    Int           @default(0) // ordering within a column
+
+  createdById String
+  assigneeId  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  deletedAt DateTime?
+
+  organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project      Project       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parentTask   Task?         @relation("Subtasks", fields: [parentTaskId], references: [id], onDelete: SetNull)
+  subtasks     Task[]        @relation("Subtasks")
+  createdBy    User          @relation("TaskCreatedBy", fields: [createdById], references: [id])
+  assignee     User?         @relation("TaskAssignee", fields: [assigneeId], references: [id])
+
+  labels      TaskLabel[]
+  comments    Comment[]
+  attachments Attachment[]
+  watchers    TaskWatcher[]
+  activity    ActivityEvent[]
+
+  @@index([organizationId])
+  @@index([projectId])
+  @@index([projectId, status])
+  @@index([assigneeId])
+  @@index([dueDate])
+  @@index([parentTaskId])
+  @@index([deletedAt])
+}
+
+// Labels are organization-scoped and many-to-many with tasks
+model Label {
+  id             String   @id @default(cuid())
+  organizationId String
+  name           String
+  color          String   @default("#64748b")
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  tasks        TaskLabel[]
+
+  @@unique([organizationId, name])
+  @@index([organizationId])
+}
+
+model TaskLabel {
+  taskId  String
+  labelId String
+
+  task  Task  @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  label Label @relation(fields: [labelId], references: [id], onDelete: Cascade)
+
+  @@id([taskId, labelId])
+  @@index([labelId])
+}
+
+// People watching a task — receive notifications on changes/comments
+model TaskWatcher {
+  taskId    String
+  userId    String
+  createdAt DateTime @default(now())
+
+  task Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([taskId, userId])
+  @@index([userId])
+}
+
+// ---------------------------------------------------------------------
+// Comments
+// ---------------------------------------------------------------------
+
+model Comment {
+  id        String   @id @default(cuid())
+  taskId    String
+  authorId  String
+  body      String   @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  deletedAt DateTime?
+
+  task   Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  author User @relation(fields: [authorId], references: [id])
+
+  @@index([taskId])
+  @@index([authorId])
+}
+
+// ---------------------------------------------------------------------
+// Attachments — abstract over local + S3 via storage layer
+// ---------------------------------------------------------------------
+
+model Attachment {
+  id           String   @id @default(cuid())
+  taskId       String
+  uploaderId   String
+  filename     String
+  contentType  String
+  size         Int       // bytes
+  storageKey   String    // path under the storage driver
+  url          String?   // public URL when available
+  createdAt    DateTime  @default(now())
+  deletedAt    DateTime?
+
+  task     Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  uploader User @relation("AttachmentUploader", fields: [uploaderId], references: [id])
+
+  @@index([taskId])
+  @@index([uploaderId])
+}
+
+// ---------------------------------------------------------------------
+// Notifications
+// ---------------------------------------------------------------------
+
+model Notification {
+  id          String           @id @default(cuid())
+  recipientId String
+  type        NotificationType
+  title       String
+  body        String?
+  // For navigation; e.g. "/projects/abc/tasks/xyz"
+  link        String?
+  // Structured payload (taskId, projectId, actorId, etc.)
+  metadata    Json?
+  readAt      DateTime?
+  createdAt   DateTime @default(now())
+
+  recipient User @relation("NotificationRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+
+  @@index([recipientId, readAt])
+  @@index([recipientId, createdAt])
+}
+
+// ---------------------------------------------------------------------
+// Audit / Activity log
+// ---------------------------------------------------------------------
+
+model ActivityEvent {
+  id             String         @id @default(cuid())
+  organizationId String
+  actorId        String?
+  action         ActivityAction
+  // Optional pointers — fill what applies to the action
+  taskId         String?
+  // Structured metadata: previous/new values, ids of touched entities, etc.
+  metadata       Json?
+  createdAt      DateTime       @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  actor        User?        @relation("ActivityActor", fields: [actorId], references: [id])
+  task         Task?        @relation(fields: [taskId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([taskId, createdAt])
+  @@index([actorId])
+}
